@@ -32,6 +32,7 @@ pub trait SurfaceSink: Send + Sync {
 pub struct SurfaceReleaser {
     generation: u32,
     available: Vec<AtomicBool>,
+    skipped: AtomicBool,
     lock: Mutex<()>,
     released: Condvar,
 }
@@ -41,6 +42,7 @@ impl SurfaceReleaser {
         Self {
             generation,
             available: (0..count).map(|_| AtomicBool::new(true)).collect(),
+            skipped: AtomicBool::new(false),
             lock: Mutex::new(()),
             released: Condvar::new(),
         }
@@ -55,6 +57,10 @@ impl SurfaceReleaser {
             flag.store(true, Ordering::Release);
             self.released.notify_all();
         }
+    }
+
+    pub fn take_skipped(&self) -> bool {
+        self.skipped.swap(false, Ordering::AcqRel)
     }
 
     fn take(&self, start: usize) -> Option<usize> {
@@ -147,6 +153,7 @@ impl SurfacePool {
             .take(self.next)
             .or_else(|| self.releaser.wait_and_take(self.next, RELEASE_TIMEOUT));
         let Some(index) = index else {
+            self.releaser.skipped.store(true, Ordering::Release);
             log::warn!("embed: no surface was released by the host; skipping a frame");
             return None;
         };

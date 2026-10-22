@@ -74,6 +74,13 @@ impl EmbedHost {
             releaser: Mutex::new(None),
         });
         CHANNELS.lock().push(Arc::downgrade(&channel));
+        log::info!(
+            "embed: window {} of process {} connected={} mach={}",
+            channel.window,
+            std::process::id(),
+            channel.stream.lock().is_some(),
+            channel.service.is_some()
+        );
         Some(Self {
             channel,
             active: AtomicBool::new(false),
@@ -109,8 +116,10 @@ impl EmbedHost {
                         continue;
                     };
                     if message["type"] == "released" {
-                        if let Some(channel) = channel.upgrade() {
-                            channel.release(&message);
+                        if let Some(channel) = channel.upgrade()
+                            && channel.release(&message)
+                        {
+                            handle(serde_json::json!({ "type": "redraw" }));
                         }
                         continue;
                     }
@@ -134,6 +143,16 @@ impl EmbedHost {
         }
     }
 
+    pub(crate) fn send_rect(&self, id: u64, rect: Option<[f64; 4]>) {
+        let window = self.channel.window;
+        self.channel.send(&match rect {
+            Some([x, y, width, height]) => format!(
+                "{{\"type\":\"rect\",\"window\":{window},\"id\":{id},\"x\":{x},\"y\":{y},\"width\":{width},\"height\":{height}}}"
+            ),
+            None => format!("{{\"type\":\"rect\",\"window\":{window},\"id\":{id}}}"),
+        });
+    }
+
     pub(crate) fn announce(&self, width: f64, height: f64, scale: f64) {
         self.channel.send(&format!(
             "{{\"type\":\"window\",\"window\":{},\"width\":{width},\"height\":{height},\"scale\":{scale}}}",
@@ -150,15 +169,17 @@ struct EmbedChannel {
 }
 
 impl EmbedChannel {
-    fn release(&self, message: &serde_json::Value) {
+    fn release(&self, message: &serde_json::Value) -> bool {
         let (Some(generation), Some(index)) =
             (message["generation"].as_u64(), message["index"].as_u64())
         else {
-            return;
+            return false;
         };
-        if let Some(releaser) = self.releaser.lock().as_ref() {
-            releaser.release(generation as u32, index as usize);
-        }
+        let Some(releaser) = self.releaser.lock().clone() else {
+            return false;
+        };
+        releaser.release(generation as u32, index as usize);
+        releaser.take_skipped()
     }
 
     fn send(&self, line: &str) {

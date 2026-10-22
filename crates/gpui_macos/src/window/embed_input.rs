@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{ScrollDelta, ScrollWheelEvent, TouchPhase};
+use gpui::{MouseExitEvent, ScrollDelta, ScrollWheelEvent, TouchPhase};
 use serde_json::Value;
 
 const NS_EVENT_PHASE_BEGAN: u64 = 1;
@@ -34,15 +34,40 @@ fn handle(window_state: &Arc<Mutex<MacWindowState>>, message: &Value) {
         )
     };
     match message["type"].as_str() {
+        Some("mouse") if message["kind"] == "exited" => dispatch(
+            window_state,
+            PlatformInput::MouseExited(MouseExitEvent {
+                position: point(
+                    px(number(message, "x") as f32),
+                    px(number(message, "y") as f32),
+                ),
+                pressed_button: None,
+                modifiers: modifiers(message["modifiers"].as_u64().unwrap_or(0)),
+            }),
+        ),
+        Some("mouse") if message["button"].as_u64().unwrap_or(0) != 0 => {
+            secondary_mouse(window_state, message)
+        }
         Some("mouse") => mouse(native_window, native_view, height, message),
         Some("scroll") => scroll(window_state, message),
         Some("key") => key(native_window, native_view, message),
         Some("flags") => flags(window_state, message),
         Some("insertText") => insert(native_view, message),
-        Some("setMarkedText") => mark(native_view, message),
+        Some("setMarkedText") => {
+            mark(native_view, message);
+            reply_rect(window_state, native_view, 0, &Value::Null);
+        }
+        Some("firstRect") => reply_rect(
+            window_state,
+            native_view,
+            message["id"].as_u64().unwrap_or(0),
+            &message["range"],
+        ),
         Some("unmarkText") => unmark_text(unsafe { &*native_view }, sel!(unmarkText)),
         Some("focus") => focus(window_state, message["active"].as_bool().unwrap_or(false)),
         Some("resize") => resize(native_window, message),
+        Some("drop") => file_drop(window_state, message),
+        Some("redraw") => redraw(window_state),
         _ => log::warn!("embed: unknown host message: {message}"),
     }
 }
@@ -57,7 +82,6 @@ fn mouse(native_window: id, native_view: id, height: Pixels, message: &Value) {
         (Some("moved"), _) => 5,
         (Some("dragged"), 0) => 6,
         (Some("dragged"), 1) => 7,
-        (Some("exited"), _) => 9,
         (Some("down"), _) => 25,
         (Some("up"), _) => 26,
         (Some("dragged"), _) => 27,
@@ -75,7 +99,6 @@ fn mouse(native_window: id, native_view: id, height: Pixels, message: &Value) {
         5 => sel!(mouseMoved:),
         6 => sel!(mouseDragged:),
         7 => sel!(rightMouseDragged:),
-        9 => sel!(mouseExited:),
         25 => sel!(otherMouseDown:),
         26 => sel!(otherMouseUp:),
         _ => sel!(otherMouseDragged:),
@@ -97,6 +120,41 @@ fn mouse(native_window: id, native_view: id, height: Pixels, message: &Value) {
             handle_view_event(&*native_view, selector, event);
         }
     }
+}
+
+fn secondary_mouse(window_state: &Arc<Mutex<MacWindowState>>, message: &Value) {
+    let button = match message["button"].as_u64() {
+        Some(1) => MouseButton::Right,
+        _ => MouseButton::Middle,
+    };
+    let position = point(
+        px(number(message, "x") as f32),
+        px(number(message, "y") as f32),
+    );
+    let modifiers = modifiers(message["modifiers"].as_u64().unwrap_or(0));
+    let click_count = message["clickCount"].as_u64().unwrap_or(1) as usize;
+    let event = match message["kind"].as_str() {
+        Some("down") => PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position,
+            modifiers,
+            click_count,
+            first_mouse: false,
+        }),
+        Some("up") => PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position,
+            modifiers,
+            click_count,
+        }),
+        Some("dragged") => PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button: Some(button),
+            modifiers,
+        }),
+        _ => return,
+    };
+    dispatch(window_state, event);
 }
 
 fn scroll(window_state: &Arc<Mutex<MacWindowState>>, message: &Value) {
@@ -204,6 +262,45 @@ fn mark(native_view: id, message: &Value) {
     );
 }
 
+fn reply_rect(
+    window_state: &Arc<Mutex<MacWindowState>>,
+    native_view: id,
+    request: u64,
+    range: &Value,
+) {
+    let (offset, length) = match range.as_array().map(|items| items.as_slice()) {
+        Some([location, length]) => (
+            location.as_u64().unwrap_or(0) as usize,
+            length.as_u64().unwrap_or(0) as usize,
+        ),
+        _ => (0, 0),
+    };
+    let rect = with_input_handler(unsafe { &*native_view }, |input_handler| {
+        let base = input_handler
+            .marked_text_range()
+            .map(|range| range.start)
+            .or_else(|| {
+                input_handler
+                    .selected_text_range(false)
+                    .map(|selection| selection.range.start)
+            })?;
+        let start = base + offset;
+        input_handler.bounds_for_range(start..start + length)
+    })
+    .flatten()
+    .map(|bounds| {
+        [
+            bounds.origin.x.as_f32() as f64,
+            bounds.origin.y.as_f32() as f64,
+            bounds.size.width.as_f32() as f64,
+            bounds.size.height.as_f32() as f64,
+        ]
+    });
+    if let Some(embed) = window_state.lock().embed.as_ref() {
+        embed.send_rect(request, rect);
+    }
+}
+
 fn focus(window_state: &Arc<Mutex<MacWindowState>>, active: bool) {
     let lock = window_state.lock();
     let Some(embed) = lock.embed.as_ref() else {
@@ -228,6 +325,48 @@ fn focus(window_state: &Arc<Mutex<MacWindowState>>, active: bool) {
             }
         })
         .detach();
+}
+
+fn file_drop(window_state: &Arc<Mutex<MacWindowState>>, message: &Value) {
+    let position = point(
+        px(number(message, "x") as f32),
+        px(number(message, "y") as f32),
+    );
+    let event = match message["phase"].as_str() {
+        Some("entered") => {
+            let paths = message["paths"]
+                .as_array()
+                .map(|paths| {
+                    paths
+                        .iter()
+                        .filter_map(|path| path.as_str().map(PathBuf::from))
+                        .collect::<SmallVec<_>>()
+                })
+                .unwrap_or_default();
+            FileDropEvent::Entered {
+                position,
+                paths: ExternalPaths(paths),
+            }
+        }
+        Some("pending") => FileDropEvent::Pending { position },
+        Some("submit") => FileDropEvent::Submit { position },
+        Some("exited") => FileDropEvent::Exited,
+        Some("ended") => FileDropEvent::Ended,
+        _ => return,
+    };
+    send_file_drop_event(window_state.clone(), event);
+}
+
+fn redraw(window_state: &Arc<Mutex<MacWindowState>>) {
+    let Some(mut callback) = window_state.lock().request_frame_callback.take() else {
+        return;
+    };
+    callback(RequestFrameOptions {
+        require_presentation: true,
+        force_render: true,
+        ..Default::default()
+    });
+    window_state.lock().request_frame_callback = Some(callback);
 }
 
 fn resize(native_window: id, message: &Value) {
