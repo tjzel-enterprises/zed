@@ -221,6 +221,9 @@ fn activation_policy_for(request: &WindowingRequest) -> ActivationPolicy {
 }
 
 fn native_activation_policy(policy: ActivationPolicy) -> NSApplicationActivationPolicy {
+    if crate::embed::is_enabled() {
+        return NSApplicationActivationPolicyAccessory;
+    }
     match policy {
         ActivationPolicy::Regular => NSApplicationActivationPolicyRegular,
         ActivationPolicy::Accessory => NSApplicationActivationPolicyAccessory,
@@ -660,6 +663,9 @@ impl Platform for MacPlatform {
     }
 
     fn activate(&self, ignoring_other_apps: bool) {
+        if crate::embed::is_enabled() {
+            return;
+        }
         unsafe {
             let app = NSApplication::sharedApplication(nil);
             app.activateIgnoringOtherApps_(ignoring_other_apps.to_objc());
@@ -1206,6 +1212,9 @@ impl Platform for MacPlatform {
     /// Match cursor style to one of the styles available
     /// in macOS's [NSCursor](https://developer.apple.com/documentation/appkit/nscursor).
     fn set_cursor_style(&self, style: CursorStyle) {
+        if crate::embed::is_enabled() {
+            crate::embed::send_cursor(&format!("{style:?}"));
+        }
         unsafe {
             set_active_window_cursor_style(style);
         }

@@ -80,6 +80,8 @@ use std::{
     time::Duration,
 };
 
+mod embed_input;
+
 const WINDOW_STATE_IVAR: &str = "windowState";
 
 static RESTORES_WORKSPACE_AT_LAUNCH_DEFAULT: Once = Once::new();
@@ -665,6 +667,7 @@ struct MacWindowState {
     cursor_style: CursorStyle,
     cursor_visible: Arc<AtomicBool>,
     frame_source: Option<WindowFrameSource>,
+    embed: Option<crate::embed::EmbedHost>,
     renderer: renderer::Renderer,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
@@ -831,13 +834,23 @@ impl MacWindowState {
         }
     }
 
+    fn announce_embed(&mut self) {
+        let size = self.content_size();
+        let scale = self.scale_factor() as f64;
+        if let Some(embed) = self.embed.as_ref() {
+            let (width, height) = (size.width.as_f32() as f64, size.height.as_f32() as f64);
+            embed.announce(width, height, scale);
+        }
+    }
+
     fn start_display_link(&mut self) {
         self.stop_display_link();
         unsafe {
-            if !self
-                .native_window
-                .occlusionState()
-                .contains(NSWindowOcclusionState::NSWindowOcclusionStateVisible)
+            if self.embed.is_none()
+                && !self
+                    .native_window
+                    .occlusionState()
+                    .contains(NSWindowOcclusionState::NSWindowOcclusionStateVisible)
             {
                 return;
             }
@@ -1098,6 +1111,7 @@ impl MacWindow {
                 cursor_style: CursorStyle::Arrow,
                 cursor_visible,
                 frame_source: None,
+                embed: None,
                 renderer: renderer::new_renderer(
                     renderer_context,
                     native_window as *mut _,
@@ -1181,6 +1195,16 @@ impl MacWindow {
 
             native_view.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable);
             native_view.setWantsBestResolutionOpenGLSurface_(YES);
+
+            if kind == WindowKind::Normal {
+                let mut lock = window.0.lock();
+                lock.embed = crate::embed::EmbedHost::new();
+                if let Some(embed) = lock.embed.as_ref() {
+                    embed.hide_window(native_window);
+                    let sink = embed.sink();
+                    lock.renderer.set_surface_sink(sink);
+                }
+            }
 
             // From winit crate: On Mojave, views automatically become layer-backed shortly after
             // being added to a native_window. Changing the layer-backedness of a view breaks the
@@ -1300,7 +1324,9 @@ impl MacWindow {
                 let mut window_state = window.0.lock();
                 window_state.move_traffic_light();
                 window_state.sheet_parent = sheet_parent;
+                window_state.announce_embed();
             }
+            embed_input::start(&window.0);
 
             pool.drain();
 
@@ -1822,7 +1848,11 @@ impl PlatformWindow for MacWindow {
     }
 
     fn is_active(&self) -> bool {
-        unsafe { self.0.lock().native_window.isKeyWindow() == YES }
+        let lock = self.0.lock();
+        if let Some(embed) = lock.embed.as_ref() {
+            return embed.is_active();
+        }
+        unsafe { lock.native_window.isKeyWindow() == YES }
     }
 
     fn visibility(&self) -> WindowVisibility {
@@ -2938,12 +2968,13 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
 }
 
 fn visibility(state: &MacWindowState) -> WindowVisibility {
-    let is_visible = unsafe {
-        state
-            .native_window
-            .occlusionState()
-            .contains(NSWindowOcclusionState::NSWindowOcclusionStateVisible)
-    };
+    let is_visible = state.embed.is_some()
+        || unsafe {
+            state
+                .native_window
+                .occlusionState()
+                .contains(NSWindowOcclusionState::NSWindowOcclusionStateVisible)
+        };
     if is_visible {
         WindowVisibility::Visible
     } else {
@@ -2987,10 +3018,11 @@ extern "C" fn window_did_change_occlusion_state(this: &Object, _: Sel, _: id) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
     unsafe {
-        if lock
-            .native_window
-            .occlusionState()
-            .contains(NSWindowOcclusionState::NSWindowOcclusionStateVisible)
+        if lock.embed.is_some()
+            || lock
+                .native_window
+                .occlusionState()
+                .contains(NSWindowOcclusionState::NSWindowOcclusionStateVisible)
         {
             lock.move_traffic_light();
             lock.start_display_link();
@@ -3101,6 +3133,7 @@ fn update_window_scale_factor(window_state: &Arc<Mutex<MacWindowState>>) {
     }
 
     lock.renderer.update_drawable_size(drawable_size);
+    lock.announce_embed();
 
     if let Some(mut callback) = lock.resize_callback.take() {
         let content_size = lock.content_size();
@@ -3282,6 +3315,7 @@ extern "C" fn set_frame_size(this: &Object, _: Sel, size: NSSize) {
     let scale_factor = lock.scale_factor();
     let drawable_size = new_size.to_device_pixels(scale_factor);
     lock.renderer.update_drawable_size(drawable_size);
+    lock.announce_embed();
 
     if let Some(mut callback) = lock.resize_callback.take() {
         let content_size = lock.content_size();

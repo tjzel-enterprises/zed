@@ -6,6 +6,7 @@
 
 mod display;
 mod display_link;
+mod embed;
 mod events;
 mod keyboard;
 mod pasteboard;

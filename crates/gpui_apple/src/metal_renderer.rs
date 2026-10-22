@@ -112,6 +112,7 @@ pub struct MetalRenderer {
     is_apple_gpu: bool,
     is_unified_memory: bool,
     presents_with_transaction: bool,
+    surface_pool: Option<crate::embed_surfaces::SurfacePool>,
     /// For headless rendering, tracks whether output should be opaque
     opaque: bool,
     command_queue: CommandQueue,
@@ -369,6 +370,7 @@ impl MetalRenderer {
             device,
             layer,
             presents_with_transaction: false,
+            surface_pool: None,
             is_apple_gpu,
             is_unified_memory,
             opaque,
@@ -402,6 +404,10 @@ impl MetalRenderer {
             .as_ref()
             .map(|l| l.as_ptr())
             .unwrap_or(ptr::null_mut())
+    }
+
+    pub fn set_surface_sink(&mut self, sink: Arc<dyn crate::embed_surfaces::SurfaceSink>) {
+        self.surface_pool = Some(crate::embed_surfaces::SurfacePool::new(sink));
     }
 
     pub fn sprite_atlas(&self) -> &Arc<MetalAtlas> {
@@ -486,6 +492,10 @@ impl MetalRenderer {
             (viewport_size.width.ceil() as i32).into(),
             (viewport_size.height.ceil() as i32).into(),
         );
+        if self.surface_pool.is_some() {
+            self.draw_to_surface(scene, viewport_size);
+            return;
+        }
         let drawable = if let Some(drawable) = layer.next_drawable() {
             drawable
         } else {
@@ -511,6 +521,42 @@ impl MetalRenderer {
         } else {
             command_buffer.present_drawable(drawable);
             command_buffer.commit();
+        }
+    }
+
+    fn draw_to_surface(&mut self, scene: &Scene, viewport_size: Size<DevicePixels>) {
+        let device = self.device.clone();
+        let Some(slot) = self
+            .surface_pool
+            .as_mut()
+            .and_then(|pool| pool.acquire(&device, viewport_size))
+        else {
+            return;
+        };
+        let command_buffer = match self.render_frame(scene, &slot.texture, viewport_size) {
+            Ok(command_buffer) => command_buffer,
+            Err(error) => {
+                slot.releaser.release(slot.generation, slot.index);
+                log::error!("failed to render: {error:#}");
+                return;
+            }
+        };
+        let crate::embed_surfaces::AcquiredSlot {
+            index,
+            generation,
+            sink,
+            ..
+        } = slot;
+        let block = RcBlock::new(move |_: ptr::NonNull<AnyObject>| {
+            sink.frame_ready(generation, index);
+        });
+        // SAFETY: Both pointee types are opaque views of the same Objective-C block pointer ABI.
+        unsafe {
+            command_buffer.add_completed_handler(&*RcBlock::as_ptr(&block).cast());
+        }
+        command_buffer.commit();
+        if let Some(pool) = self.surface_pool.as_mut() {
+            pool.submitted(index, command_buffer);
         }
     }
 
