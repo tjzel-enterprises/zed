@@ -152,6 +152,10 @@ static MIGRATION_TASK_SPAWNED: AtomicBool = AtomicBool::new(false);
 /// migration has already run or when another invocation in this process
 /// has already started it.
 pub fn migrate_rules_to_skills_if_needed(fs: Arc<dyn Fs>, cx: &mut App) {
+    if std::env::var_os("ZED_EMBED_SOCKET").is_some() {
+        log::info!("Embedded mode; skipping the rules-to-skills migration");
+        return;
+    }
     if migration_done() {
         log::info!("Rules-to-skills migration already marked done; skipping startup migration");
         return;

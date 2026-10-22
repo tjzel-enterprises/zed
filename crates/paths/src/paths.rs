@@ -228,7 +228,9 @@ pub fn hang_traces_dir() -> &'static PathBuf {
 pub fn logs_dir() -> &'static PathBuf {
     static LOGS_DIR: OnceLock<PathBuf> = OnceLock::new();
     LOGS_DIR.get_or_init(|| {
-        if cfg!(target_os = "macos") {
+        if cfg!(target_os = "macos")
+            && (std::env::var_os("ZED_EMBED_SOCKET").is_none() || CUSTOM_DATA_DIR.get().is_none())
+        {
             home_dir().join("Library/Logs").join(APP_NAME)
         } else {
             data_dir().join("logs")

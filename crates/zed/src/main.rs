@@ -359,6 +359,7 @@ fn main() {
 
     let failed_single_instance_check = if *zed_env_vars::ZED_STATELESS
         || *release_channel::RELEASE_CHANNEL == ReleaseChannel::Dev
+        || std::env::var_os("ZED_EMBED_SOCKET").is_some()
     {
         false
     } else {
