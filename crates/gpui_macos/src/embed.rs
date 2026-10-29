@@ -140,6 +140,9 @@ impl EmbedHost {
             let () = msg_send![native_window, setAlphaValue: 0.0f64];
             let () = msg_send![native_window, setIgnoresMouseEvents: YES];
             let () = msg_send![native_window, setHasShadow: NO];
+            let behavior: u64 = (1 << 0) | (1 << 3) | (1 << 6) | (1 << 9);
+            let () = msg_send![native_window, setCollectionBehavior: behavior];
+            let () = msg_send![native_window, setExcludedFromWindowsMenu: YES];
         }
     }
 
